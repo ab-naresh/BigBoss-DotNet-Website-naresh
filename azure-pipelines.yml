@@ -3,21 +3,25 @@
 # https://docs.microsoft.com/azure/devops/pipelines/languages/docker
 
 trigger:
-- main
+  branches:
+    include:
+    - main
 
 resources:
-- repo: self
+  repositories:
+  - repository: self
 
 variables:
-  # Container registry service connection established during pipeline creation
-  dockerRegistryServiceConnection: '22257f61-a64b-4a01-abc6-aa15db88d53e'
-  imageRepository: 'abnareshbigbossdotnetwebsitenaresh'
-  containerRegistry: 'myinstitutecr.azurecr.io'
-  dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
-  tag: '$(Build.BuildId)'
-
-  # Agent VM image name
-  vmImageName: 'Default'
+- name: dockerRegistryServiceConnection
+  value: '22257f61-a64b-4a01-abc6-aa15db88d53e'
+- name: imageRepository
+  value: 'abnareshbigbossdotnetwebsitenaresh'
+- name: containerRegistry
+  value: 'myinstitutecr.azurecr.io'
+- name: dockerfilePath
+  value: '$(Build.SourcesDirectory)/Dockerfile'
+- name: tag
+  value: '$(Build.BuildId)'
 
 stages:
 - stage: Build
@@ -26,7 +30,7 @@ stages:
   - job: Build
     displayName: Build
     pool:
-      vmImage: Default
+      name: Default
     steps:
     - task: Docker@2
       displayName: Build and push an image to container registry
