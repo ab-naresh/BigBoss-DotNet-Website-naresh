@@ -5,35 +5,268 @@
 trigger:
 - main
 
-resources:
-- repo: self
+pool:
+  vmImage: ubuntu-latest
 
 variables:
-  # Container registry service connection established during pipeline creation
-  dockerRegistryServiceConnection: '22257f61-a64b-4a01-abc6-aa15db88d53e'
-  imageRepository: 'abnareshbigbossdotnetwebsitenaresh'
-  containerRegistry: 'myinstitutecr.azurecr.io'
-  dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
-  tag: '$(Build.BuildId)'
+  # Change this to your Azure Resource Manager service connection name
+  azureServiceConnection: 'BigBoss-Dev-Connection'
 
-  # Agent VM image name
-  vmImageName: 'Default'
+  # Terraform folder
+  terraformDirectory: '$(Build.SourcesDirectory)/terraform'
+
+  # Docker settings
+  imageRepository: 'bigboss-dotnet'
+  dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
+  imageTag: '$(Build.BuildId)'
+  appPort: '8080'
+
+  # Terraform remote state storage - create this storage account once
+  tfStateResourceGroup: 'YOUR-STATE-RESOURCE-GROUP'
+  tfStateStorageAccount: 'YOUR-STATE-STORAGE-ACCOUNT'
+  tfStateContainer: 'tfstate'
+  tfStateKey: 'bigboss-dev.tfstate'
 
 stages:
-- stage: Build
-  displayName: Build and push stage
+
+# STAGE 1: CREATE AZURE INFRASTRUCTURE
+- stage: Infrastructure
+  displayName: 'Create Dev Infrastructure'
+
   jobs:
-  - job: Build
-    displayName: Build
-    pool:
-      vmImage: Default
+  - job: Terraform
+    displayName: 'Terraform - Create ACR and AKS'
+
     steps:
-    - task: Docker@2
-      displayName: Build and push an image to container registry
+    - task: AzureCLI@2
+      displayName: 'Terraform Init, Plan and Apply'
       inputs:
-        command: buildAndPush
-        repository: $(imageRepository)
-        dockerfile: $(dockerfilePath)
-        containerRegistry: $(dockerRegistryServiceConnection)
-        tags: |
-          $(tag)
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: bash
+        scriptLocation: inlineScript
+        addSpnToEnvironment: true
+        inlineScript: |
+          set -euo pipefail
+
+          echo "Installing Terraform"
+
+          curl -fsSLo /tmp/terraform.zip \
+            https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_linux_amd64.zip
+
+          sudo unzip -o /tmp/terraform.zip -d /usr/local/bin/
+
+          terraform version
+
+          echo "Getting Azure subscription details"
+
+          export ARM_SUBSCRIPTION_ID=$(az account show --query id -o tsv)
+          export ARM_TENANT_ID=$(az account show --query tenantId -o tsv)
+
+          cd "$(terraformDirectory)"
+
+          echo "Terraform Init"
+
+          terraform init \
+            -backend-config="resource_group_name=$(tfStateResourceGroup)" \
+            -backend-config="storage_account_name=$(tfStateStorageAccount)" \
+            -backend-config="container_name=$(tfStateContainer)" \
+            -backend-config="key=$(tfStateKey)"
+
+          echo "Terraform Validate"
+
+          terraform validate
+
+          echo "Terraform Plan"
+
+          terraform plan -out=tfplan
+
+          echo "Terraform Apply"
+
+          terraform apply -auto-approve tfplan
+
+          echo "Infrastructure created successfully"
+
+# STAGE 2: BUILD AND PUSH DOCKER IMAGE
+- stage: BuildAndPush
+  displayName: 'Build and Push Docker Image'
+  dependsOn: Infrastructure
+
+  jobs:
+  - job: Docker
+    displayName: 'Docker Build and Push'
+
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Build Docker Image and Push to New ACR'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: bash
+        scriptLocation: inlineScript
+        addSpnToEnvironment: true
+        inlineScript: |
+          set -euo pipefail
+
+          cd "$(terraformDirectory)"
+
+          ACR_NAME=$(terraform output -raw acr_name)
+          ACR_LOGIN_SERVER=$(terraform output -raw acr_login_server)
+
+          IMAGE="$(imageRepository):$(imageTag)"
+          FULL_IMAGE="$ACR_LOGIN_SERVER/$IMAGE"
+
+          echo "Logging in to new ACR"
+
+          PIPELINE_SP_OBJECT_ID=$(az ad sp show \
+            --id "$servicePrincipalId" \
+            --query id -o tsv)
+
+          ACR_ID=$(az acr show \
+            --name "$ACR_NAME" \
+            --query id -o tsv)
+
+          az role assignment create \
+            --assignee-object-id "$PIPELINE_SP_OBJECT_ID" \
+            --assignee-principal-type ServicePrincipal \
+            --role AcrPush \
+            --scope "$ACR_ID"
+
+          az acr login --name "$ACR_NAME"
+
+          echo "Building Docker image"
+
+          docker build \
+            -f "$(dockerfilePath)" \
+            -t "$FULL_IMAGE" \
+            "$(Build.SourcesDirectory)"
+
+          echo "Pushing Docker image to ACR"
+
+          docker push "$FULL_IMAGE"
+
+          echo "Image pushed successfully: $FULL_IMAGE"
+
+# STAGE 3: DEPLOY APPLICATION TO AKS
+- stage: Deploy
+  displayName: 'Deploy Application to AKS'
+  dependsOn: BuildAndPush
+
+  jobs:
+  - job: AKSDeploy
+    displayName: 'Kubernetes Deployment'
+
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Deploy Application, Service and Gateway'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          cd "$(terraformDirectory)"
+
+          RG_NAME=$(terraform output -raw resource_group_name)
+          AKS_NAME=$(terraform output -raw aks_name)
+          ACR_NAME=$(terraform output -raw acr_name)
+          ACR_LOGIN_SERVER=$(terraform output -raw acr_login_server)
+
+          FULL_IMAGE="$ACR_LOGIN_SERVER/$(imageRepository):$(imageTag)"
+
+          echo "Enabling AKS Gateway API"
+
+          az aks update \
+            --resource-group "$RG_NAME" \
+            --name "$AKS_NAME" \
+            --enable-gateway-api \
+            --enable-app-routing-istio
+
+          echo "Connecting to AKS"
+
+          az aks get-credentials \
+            --resource-group "$RG_NAME" \
+            --name "$AKS_NAME" \
+            --admin \
+            --overwrite-existing
+
+          echo "Creating namespace"
+
+          kubectl create namespace bigboss-dev \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          echo "Creating deployment"
+
+          kubectl create deployment bigboss-dev-deployment \
+            --image="$FULL_IMAGE" \
+            --port="$(appPort)" \
+            --namespace=bigboss-dev \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          kubectl scale deployment bigboss-dev-deployment \
+            --replicas=2 \
+            --namespace=bigboss-dev
+
+          echo "Creating Kubernetes Service"
+
+          kubectl expose deployment bigboss-dev-deployment \
+            --name=bigboss-dev-service \
+            --port=80 \
+            --target-port="$(appPort)" \
+            --type=ClusterIP \
+            --namespace=bigboss-dev \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+          echo "Creating Gateway"
+
+          cat <<'EOF' | kubectl apply -f -
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: Gateway
+          metadata:
+            name: bigboss-dev-gateway
+            namespace: bigboss-dev
+          spec:
+            gatewayClassName: approuting-istio
+            listeners:
+            - name: http
+              hostname: "*"
+              port: 80
+              protocol: HTTP
+              allowedRoutes:
+                namespaces:
+                  from: Same
+          ---
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: HTTPRoute
+          metadata:
+            name: bigboss-dev-route
+            namespace: bigboss-dev
+          spec:
+            parentRefs:
+            - name: bigboss-dev-gateway
+            rules:
+            - backendRefs:
+              - name: bigboss-dev-service
+                port: 80
+          EOF
+
+          echo "Waiting for application rollout"
+
+          kubectl rollout status deployment/bigboss-dev-deployment \
+            -n bigboss-dev \
+            --timeout=300s
+
+          echo "Waiting for Gateway"
+
+          kubectl wait \
+            --for=condition=programmed \
+            gateway/bigboss-dev-gateway \
+            -n bigboss-dev \
+            --timeout=600s
+
+          echo "Getting Gateway IP"
+
+          kubectl get gateway bigboss-dev-gateway \
+            -n bigboss-dev \
+            -o wide
+
+          echo "All deployment steps completed"
