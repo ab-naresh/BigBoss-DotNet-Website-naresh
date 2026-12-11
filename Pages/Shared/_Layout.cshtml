@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@ViewData["Title"] - BIGBOSS</title>
+    <link rel="stylesheet" href="~/css/site.css" />
+</head>
+<body>
+<header class="topbar">
+    <a class="brand" asp-page="/Index">BIGBOSS</a>
+    <nav>
+        <a asp-page="/Index">Home</a>
+        <a asp-page="/About">About</a>
+        <a asp-page="/Testimonials">Testimonials</a>
+        <a class="nav-cta" asp-page="/Register">Get started</a>
+    </nav>
+</header>
+<main>@RenderBody()</main>
+<footer><span>© @DateTime.Now.Year BIGBOSS</span><span>Built with ASP.NET Core</span></footer>
+</body>
+</html>

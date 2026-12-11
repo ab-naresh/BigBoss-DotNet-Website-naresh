@@ -1,0 +1,8 @@
+**/.docker
+**/.vs
+**/bin
+**/obj
+**/out
+.git
+.gitignore
+README.md

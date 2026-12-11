@@ -1,0 +1,20 @@
+@page
+@model RegisterModel
+@{
+    ViewData["Title"] = "Get started";
+}
+<section class="form-wrap">
+    <div class="eyebrow">JOIN BIGBOSS</div>
+    <h1>Let's get <span>started.</span></h1>
+    <p>This starter form demonstrates the user interface. It does not create or store accounts.</p>
+    @if (!string.IsNullOrWhiteSpace(Model.Message)) { <div class="notice">@Model.Message</div> }
+    <form method="post">
+        <label asp-for="Name">Your name</label>
+        <input asp-for="Name" placeholder="Enter your name" required />
+        <span asp-validation-for="Name" class="validation"></span>
+        <label asp-for="Email">Email address</label>
+        <input asp-for="Email" type="email" placeholder="you@example.com" required />
+        <span asp-validation-for="Email" class="validation"></span>
+        <button class="button primary" type="submit">Submit</button>
+    </form>
+</section>
