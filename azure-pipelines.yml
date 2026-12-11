@@ -2,365 +2,386 @@
 # Build and push an image to Azure Container Registry
 # https://docs.microsoft.com/azure/devops/pipelines/languages/docker
 
+
 trigger:
 - main
 
-# Use your self-hosted Default agent pool
 pool:
   name: Default
 
 variables:
-  # Azure DevOps -> Project Settings -> Service connections
   azureServiceConnection: 'BigBoss-Dev-Connection'
 
-  # Repository paths
-  terraformDirectory: '$(Build.SourcesDirectory)/terraform'
-  dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
+  # Terraform files are assumed to be in repository root
+  terraformDirectory: '$(Build.SourcesDirectory)'
 
   # Dev environment
   resourceGroupName: 'bigboss-dev-rg'
-  namespace: 'bigboss-dev'
+  vnetName: 'bigboss-dev-vnet'
+  subnetName: 'bigboss-dev-subnet'
+  acrName: 'bigbossdevnaresh2026'
+  aksName: 'bigboss-dev-aks'
+  dnsPrefix: 'bigbossdevaks'
 
-  # Docker image
+  # Docker
   imageRepository: 'bigboss-dotnet'
   imageTag: '$(Build.BuildId)'
+  dockerfilePath: '$(Build.SourcesDirectory)/Dockerfile'
 
-  # Change this to your actual .NET application listening port
+  # Change this if your application listens on another port
   appPort: '8080'
 
-  # Terraform remote state - create this storage account and container first
-  tfStateResourceGroup: 'YOUR-STATE-RESOURCE-GROUP'
-  tfStateStorageAccount: 'YOUR-STATE-STORAGE-ACCOUNT'
-  tfStateContainer: 'tfstate'
-  tfStateKey: 'bigboss-dev.tfstate'
+steps:
+- task: AzureCLI@2
+  displayName: 'Build Infrastructure, Docker Image and Deploy to AKS'
+  inputs:
+    azureSubscription: '$(azureServiceConnection)'
+    scriptType: pscore
+    scriptLocation: inlineScript
+    addSpnToEnvironment: true
 
-stages:
+    inlineScript: |
+      $ErrorActionPreference = "Stop"
 
-# =====================================================
-# STAGE 1: CREATE AZURE INFRASTRUCTURE USING TERRAFORM
-# =====================================================
+      # ==========================================
+      # STEP 1: CHECK TOOLS
+      # ==========================================
 
-- stage: Infrastructure
-  displayName: '01 - Create Dev Infrastructure'
+      Write-Host "Checking Azure login"
+      az account show -o table
+      if ($LASTEXITCODE -ne 0) { throw "Azure login failed" }
 
-  jobs:
-  - job: Terraform
-    displayName: 'Create Resource Group, VNet, ACR and AKS'
+      Write-Host "Installing Terraform"
 
-    steps:
-    - task: AzureCLI@2
-      displayName: 'Terraform Init, Validate, Plan and Apply'
-      inputs:
-        azureSubscription: '$(azureServiceConnection)'
-        scriptType: pscore
-        scriptLocation: inlineScript
-        inlineScript: |
-          $ErrorActionPreference = "Stop"
+      $toolsDir = "$(Agent.TempDirectory)\bigboss-tools"
+      New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
 
-          Write-Host "Checking Azure login"
-          az account show -o table
+      $terraformZip = "$toolsDir\terraform.zip"
 
-          Write-Host "Checking Terraform"
-          terraform version
+      Invoke-WebRequest `
+        -Uri "https://releases.hashicorp.com/terraform/1.10.5/terraform_1.10.5_windows_amd64.zip" `
+        -OutFile $terraformZip
 
-          Set-Location "$(terraformDirectory)"
+      Expand-Archive -Path $terraformZip -DestinationPath $toolsDir -Force
 
-          Write-Host "Terraform Init"
+      $env:PATH = "$toolsDir;$env:PATH"
 
-          terraform init `
-            -backend-config="resource_group_name=$(tfStateResourceGroup)" `
-            -backend-config="storage_account_name=$(tfStateStorageAccount)" `
-            -backend-config="container_name=$(tfStateContainer)" `
-            -backend-config="key=$(tfStateKey)" `
-            -backend-config="use_cli=true" `
-            -backend-config="use_azuread_auth=true"
+      terraform version
+      if ($LASTEXITCODE -ne 0) { throw "Terraform installation failed" }
 
-          if ($LASTEXITCODE -ne 0) { throw "Terraform init failed" }
+      Write-Host "Checking Docker"
+      docker version
+      if ($LASTEXITCODE -ne 0) { throw "Docker is not installed or not running" }
 
-          Write-Host "Terraform Validate"
-          terraform validate
+      # ==========================================
+      # STEP 2: CHECK NEW ACR NAME
+      # ==========================================
 
-          if ($LASTEXITCODE -ne 0) { throw "Terraform validate failed" }
+      Write-Host "Checking ACR name availability"
 
-          Write-Host "Terraform Plan"
-          terraform plan -out=tfplan
+      $acrAvailable = az acr check-name `
+        --name "$(acrName)" `
+        --query nameAvailable -o tsv
 
-          if ($LASTEXITCODE -ne 0) { throw "Terraform plan failed" }
+      if ($LASTEXITCODE -ne 0) { throw "ACR name check failed" }
 
-          Write-Host "Terraform Apply"
-          terraform apply -auto-approve tfplan
+      if ($acrAvailable -ne "true") {
+        throw "ACR name $(acrName) is unavailable. Change the acrName variable."
+      }
 
-          if ($LASTEXITCODE -ne 0) { throw "Terraform apply failed" }
+      # ==========================================
+      # STEP 3: TERRAFORM CREATE AZURE RESOURCES
+      # ==========================================
 
-          Write-Host "Azure infrastructure created successfully"
+      Write-Host "Starting Terraform"
 
-# =====================================================
-# STAGE 2: BUILD DOCKER IMAGE AND PUSH TO NEW ACR
-# =====================================================
+      Set-Location "$(terraformDirectory)"
 
-- stage: BuildAndPush
-  displayName: '02 - Build and Push Docker Image'
-  dependsOn: Infrastructure
+      terraform init
+      if ($LASTEXITCODE -ne 0) { throw "Terraform init failed" }
 
-  jobs:
-  - job: Docker
-    displayName: 'Build Docker Image and Push to ACR'
+      terraform validate
+      if ($LASTEXITCODE -ne 0) { throw "Terraform validate failed" }
 
-    steps:
-    - task: AzureCLI@2
-      displayName: 'Build and Push Image to New ACR'
-      inputs:
-        azureSubscription: '$(azureServiceConnection)'
-        scriptType: pscore
-        scriptLocation: inlineScript
-        inlineScript: |
-          $ErrorActionPreference = "Stop"
+      terraform plan `
+        -var="location=Central India" `
+        -var="resource_group_name=$(resourceGroupName)" `
+        -var="vnet_name=$(vnetName)" `
+        -var="subnet_name=$(subnetName)" `
+        -var="acr_name=$(acrName)" `
+        -var="aks_name=$(aksName)" `
+        -var="dns_prefix=$(dnsPrefix)" `
+        -out=tfplan
 
-          Write-Host "Checking Docker"
-          docker version
+      if ($LASTEXITCODE -ne 0) { throw "Terraform plan failed" }
 
-          Set-Location "$(terraformDirectory)"
+      Write-Host "Creating Azure resources"
 
-          Write-Host "Initializing Terraform backend"
+      terraform apply -auto-approve tfplan
+      if ($LASTEXITCODE -ne 0) { throw "Terraform apply failed" }
 
-          terraform init `
-            -backend-config="resource_group_name=$(tfStateResourceGroup)" `
-            -backend-config="storage_account_name=$(tfStateStorageAccount)" `
-            -backend-config="container_name=$(tfStateContainer)" `
-            -backend-config="key=$(tfStateKey)" `
-            -backend-config="use_cli=true" `
-            -backend-config="use_azuread_auth=true"
+      # ==========================================
+      # STEP 4: GET TERRAFORM OUTPUTS
+      # ==========================================
 
-          if ($LASTEXITCODE -ne 0) { throw "Terraform init failed" }
+      $rgName = terraform output -raw resource_group_name
+      $acrLoginServer = terraform output -raw acr_login_server
+      $clusterName = terraform output -raw aks_name
 
-          $acrName = terraform output -raw acr_name
-          if ($LASTEXITCODE -ne 0) { throw "Cannot read ACR name" }
+      if ($LASTEXITCODE -ne 0) { throw "Terraform outputs failed" }
 
-          $acrLoginServer = terraform output -raw acr_login_server
-          if ($LASTEXITCODE -ne 0) { throw "Cannot read ACR login server" }
+      Write-Host "Resource Group: $rgName"
+      Write-Host "ACR Login Server: $acrLoginServer"
+      Write-Host "AKS Cluster: $clusterName"
 
-          $image = "$(imageRepository):$(imageTag)"
-          $fullImage = "$acrLoginServer/$image"
+      # ==========================================
+      # STEP 5: GIVE PIPELINE IDENTITY ACR PUSH
+      # ==========================================
 
-          Write-Host "New ACR: $acrName"
-          Write-Host "Image: $fullImage"
+      Write-Host "Assigning AcrPush permission"
 
-          Write-Host "Logging into new ACR"
-          az acr login --name $acrName
+      $spObjectId = az ad sp show `
+        --id $env:servicePrincipalId `
+        --query id -o tsv
 
-          if ($LASTEXITCODE -ne 0) { throw "ACR login failed" }
+      if ($LASTEXITCODE -ne 0) { throw "Cannot find pipeline service principal" }
 
-          Write-Host "Building Docker image"
+      $acrId = az acr show `
+        --name "$(acrName)" `
+        --query id -o tsv
 
-          docker build `
-            -f "$(dockerfilePath)" `
-            -t $fullImage `
-            "$(Build.SourcesDirectory)"
+      if ($LASTEXITCODE -ne 0) { throw "Cannot find new ACR" }
 
-          if ($LASTEXITCODE -ne 0) { throw "Docker build failed" }
+      az role assignment create `
+        --assignee-object-id $spObjectId `
+        --assignee-principal-type ServicePrincipal `
+        --role AcrPush `
+        --scope $acrId
 
-          Write-Host "Pushing Docker image"
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "Checking whether AcrPush is already assigned"
+        az role assignment list --scope $acrId --query "[?roleDefinitionName=='AcrPush']" -o table
+      }
 
-          docker push $fullImage
+      Start-Sleep -Seconds 30
 
-          if ($LASTEXITCODE -ne 0) { throw "Docker push failed" }
+      # ==========================================
+      # STEP 6: BUILD AND PUSH DOCKER IMAGE
+      # ==========================================
 
-          Write-Host "Docker image pushed successfully"
-          Write-Host $fullImage
+      Write-Host "Logging into new ACR"
 
-# =====================================================
-# STAGE 3: CONNECT AKS TO ACR AND DEPLOY APPLICATION
-# =====================================================
+      az acr login --name "$(acrName)"
+      if ($LASTEXITCODE -ne 0) { throw "ACR login failed" }
 
-- stage: Deploy
-  displayName: '03 - Deploy Application to AKS'
-  dependsOn: BuildAndPush
+      $fullImage = "$(acrName).azurecr.io/$(imageRepository):$(imageTag)"
 
-  jobs:
-  - job: AKSDeploy
-    displayName: 'Kubernetes Deployment'
+      Write-Host "Building Docker image: $fullImage"
 
-    steps:
-    - task: AzureCLI@2
-      displayName: 'Deploy Namespace, Deployment, Service and Gateway'
-      inputs:
-        azureSubscription: '$(azureServiceConnection)'
-        scriptType: pscore
-        scriptLocation: inlineScript
-        inlineScript: |
-          $ErrorActionPreference = "Stop"
+      docker build `
+        -f "$(dockerfilePath)" `
+        -t $fullImage `
+        "$(Build.SourcesDirectory)"
 
-          Set-Location "$(terraformDirectory)"
+      if ($LASTEXITCODE -ne 0) { throw "Docker build failed" }
 
-          Write-Host "Initializing Terraform backend"
+      Write-Host "Pushing Docker image"
 
-          terraform init `
-            -backend-config="resource_group_name=$(tfStateResourceGroup)" `
-            -backend-config="storage_account_name=$(tfStateStorageAccount)" `
-            -backend-config="container_name=$(tfStateContainer)" `
-            -backend-config="key=$(tfStateKey)" `
-            -backend-config="use_cli=true" `
-            -backend-config="use_azuread_auth=true"
+      docker push $fullImage
+      if ($LASTEXITCODE -ne 0) { throw "Docker push failed" }
 
-          if ($LASTEXITCODE -ne 0) { throw "Terraform init failed" }
+      Write-Host "Docker image pushed successfully"
 
-          $rgName = terraform output -raw resource_group_name
-          $aksName = terraform output -raw aks_name
-          $acrName = terraform output -raw acr_name
-          $acrLoginServer = terraform output -raw acr_login_server
+      # ==========================================
+      # STEP 7: ENABLE AKS GATEWAY API
+      # ==========================================
 
-          if ($LASTEXITCODE -ne 0) { throw "Unable to read Terraform outputs" }
+      Write-Host "Enabling AKS Gateway API"
 
-          $fullImage = "$acrLoginServer/$(imageRepository):$(imageTag)"
+      az aks update `
+        --resource-group $rgName `
+        --name $clusterName `
+        --enable-gateway-api `
+        --enable-app-routing-istio
 
-          Write-Host "Resource Group: $rgName"
-          Write-Host "AKS Cluster: $aksName"
-          Write-Host "ACR: $acrName"
-          Write-Host "Application Image: $fullImage"
+      if ($LASTEXITCODE -ne 0) { throw "AKS Gateway API enablement failed" }
 
-          Write-Host "Enabling AKS Gateway API ingress"
+      # ==========================================
+      # STEP 8: CONNECT TO AKS
+      # ==========================================
 
-          az aks update `
-            --resource-group $rgName `
-            --name $aksName `
-            --enable-gateway-api `
-            --enable-app-routing-istio
+      Write-Host "Installing kubectl"
 
-          if ($LASTEXITCODE -ne 0) { throw "Could not enable Gateway API ingress" }
+      $kubectlPath = "$toolsDir\kubectl.exe"
+      $kubeloginPath = "$toolsDir\kubelogin.exe"
 
-          Write-Host "Getting AKS credentials"
+      az aks install-cli `
+        --install-location $kubectlPath `
+        --kubelogin-install-location $kubeloginPath
 
-          az aks get-credentials `
-            --resource-group $rgName `
-            --name $aksName `
-            --admin `
-            --overwrite-existing
+      if ($LASTEXITCODE -ne 0) { throw "kubectl installation failed" }
 
-          if ($LASTEXITCODE -ne 0) { throw "Could not get AKS credentials" }
+      $env:PATH = "$toolsDir;$env:PATH"
 
-          Write-Host "Checking Kubernetes connection"
-          kubectl get nodes
+      Write-Host "Getting AKS credentials"
 
-          if ($LASTEXITCODE -ne 0) { throw "Cannot connect to AKS" }
+      az aks get-credentials `
+        --resource-group $rgName `
+        --name $clusterName `
+        --admin `
+        --overwrite-existing
 
-          Write-Host "Creating namespace"
+      if ($LASTEXITCODE -ne 0) { throw "AKS credentials failed" }
 
-          kubectl create namespace $(namespace) `
-            --dry-run=client -o yaml | kubectl apply -f -
+      kubectl get nodes
+      if ($LASTEXITCODE -ne 0) { throw "Cannot connect to AKS" }
 
-          if ($LASTEXITCODE -ne 0) { throw "Namespace creation failed" }
+      # ==========================================
+      # STEP 9: CREATE NAMESPACE
+      # ==========================================
 
-          Write-Host "Creating application deployment"
+      Write-Host "Creating namespace"
 
-          kubectl create deployment bigboss-dev-deployment `
-            --image=$fullImage `
-            --namespace=$(namespace) `
-            --port=$(appPort) `
-            --dry-run=client -o yaml | kubectl apply -f -
+      kubectl create namespace bigboss-dev `
+        --dry-run=client -o yaml | kubectl apply -f -
 
-          if ($LASTEXITCODE -ne 0) { throw "Deployment creation failed" }
+      if ($LASTEXITCODE -ne 0) { throw "Namespace creation failed" }
 
-          Write-Host "Setting application image"
+      # ==========================================
+      # STEP 10: CREATE DEPLOYMENT
+      # ==========================================
 
-          kubectl set image deployment/bigboss-dev-deployment `
-            bigboss-dev-deployment=$fullImage `
-            --namespace=$(namespace)
+      Write-Host "Creating Kubernetes deployment"
 
-          if ($LASTEXITCODE -ne 0) { throw "Setting image failed" }
-
-          Write-Host "Scaling application"
-
-          kubectl scale deployment bigboss-dev-deployment `
-            --replicas=2 `
-            --namespace=$(namespace)
-
-          Write-Host "Creating application Service"
-
-          @"
-          apiVersion: v1
-          kind: Service
+      $deploymentYaml = @"
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: bigboss-dev-deployment
+        namespace: bigboss-dev
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: bigboss-dev
+        template:
           metadata:
-            name: bigboss-dev-service
-            namespace: $(namespace)
+            labels:
+              app: bigboss-dev
           spec:
-            type: ClusterIP
-            selector:
-              app: bigboss-dev-deployment
-            ports:
-            - name: http
-              port: 80
-              targetPort: $(appPort)
-              protocol: TCP
-          "@ | kubectl apply -f -
+            containers:
+            - name: bigboss-dotnet
+              image: $fullImage
+              imagePullPolicy: Always
+              ports:
+              - containerPort: $(appPort)
+      "@
 
-          if ($LASTEXITCODE -ne 0) { throw "Service creation failed" }
+      $deploymentFile = "$toolsDir\deployment.yaml"
+      Set-Content -Path $deploymentFile -Value $deploymentYaml
 
-          Write-Host "Creating Gateway and HTTPRoute"
+      kubectl apply -f $deploymentFile
+      if ($LASTEXITCODE -ne 0) { throw "Deployment creation failed" }
 
-          @"
-          apiVersion: gateway.networking.k8s.io/v1
-          kind: Gateway
-          metadata:
-            name: bigboss-dev-gateway
-            namespace: $(namespace)
-          spec:
-            gatewayClassName: approuting-istio
-            listeners:
-            - name: http
-              port: 80
-              protocol: HTTP
-              allowedRoutes:
-                namespaces:
-                  from: Same
-          ---
-          apiVersion: gateway.networking.k8s.io/v1
-          kind: HTTPRoute
-          metadata:
-            name: bigboss-dev-route
-            namespace: $(namespace)
-          spec:
-            parentRefs:
-            - name: bigboss-dev-gateway
-            rules:
-            - backendRefs:
-              - name: bigboss-dev-service
-                port: 80
-          "@ | kubectl apply -f -
+      # ==========================================
+      # STEP 11: CREATE LOAD BALANCER SERVICE
+      # ==========================================
 
-          if ($LASTEXITCODE -ne 0) { throw "Gateway or HTTPRoute creation failed" }
+      Write-Host "Creating Kubernetes Service"
 
-          Write-Host "Waiting for application rollout"
+      $serviceYaml = @"
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: bigboss-dev-service
+        namespace: bigboss-dev
+      spec:
+        type: ClusterIP
+        selector:
+          app: bigboss-dev
+        ports:
+        - name: http
+          port: 80
+          targetPort: $(appPort)
+          protocol: TCP
+      "@
 
-          kubectl rollout status deployment/bigboss-dev-deployment `
-            --namespace=$(namespace) `
-            --timeout=300s
+      $serviceFile = "$toolsDir\service.yaml"
+      Set-Content -Path $serviceFile -Value $serviceYaml
 
-          if ($LASTEXITCODE -ne 0) { throw "Application rollout failed" }
+      kubectl apply -f $serviceFile
+      if ($LASTEXITCODE -ne 0) { throw "Service creation failed" }
 
-          Write-Host "Waiting for Gateway"
+      # ==========================================
+      # STEP 12: CREATE GATEWAY AND HTTPROUTE
+      # ==========================================
 
-          kubectl wait `
-            --for=condition=programmed `
-            gateway/bigboss-dev-gateway `
-            --namespace=$(namespace) `
-            --timeout=600s
+      Write-Host "Creating Gateway and HTTPRoute"
 
-          if ($LASTEXITCODE -ne 0) { throw "Gateway was not programmed in time" }
+      $gatewayYaml = @"
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: Gateway
+      metadata:
+        name: bigboss-dev-gateway
+        namespace: bigboss-dev
+      spec:
+        gatewayClassName: approuting-istio
+        listeners:
+        - name: http
+          port: 80
+          protocol: HTTP
+          allowedRoutes:
+            namespaces:
+              from: Same
+      ---
+      apiVersion: gateway.networking.k8s.io/v1
+      kind: HTTPRoute
+      metadata:
+        name: bigboss-dev-route
+        namespace: bigboss-dev
+      spec:
+        parentRefs:
+        - name: bigboss-dev-gateway
+        rules:
+        - backendRefs:
+          - name: bigboss-dev-service
+            port: 80
+      "@
 
-          Write-Host "Checking all Kubernetes resources"
+      $gatewayFile = "$toolsDir\gateway.yaml"
+      Set-Content -Path $gatewayFile -Value $gatewayYaml
 
-          kubectl get namespace
-          kubectl get deployments -n $(namespace)
-          kubectl get pods -n $(namespace)
-          kubectl get services -n $(namespace)
-          kubectl get gateway -n $(namespace)
-          kubectl get httproute -n $(namespace)
+      kubectl apply -f $gatewayFile
+      if ($LASTEXITCODE -ne 0) { throw "Gateway or HTTPRoute creation failed" }
 
-          Write-Host "Gateway external IP"
+      # ==========================================
+      # STEP 13: VERIFY DEPLOYMENT
+      # ==========================================
 
-          kubectl get service bigboss-dev-gateway-approuting-istio `
-            --namespace=$(namespace)
+      Write-Host "Waiting for application rollout"
 
-          Write-Host "Dev application deployment completed"
+      kubectl rollout status deployment/bigboss-dev-deployment `
+        -n bigboss-dev `
+        --timeout=300s
 
--
+      if ($LASTEXITCODE -ne 0) { throw "Application rollout failed" }
+
+      Write-Host "Checking Kubernetes resources"
+
+      kubectl get namespaces
+      kubectl get deployments -n bigboss-dev
+      kubectl get pods -n bigboss-dev
+      kubectl get services -n bigboss-dev
+      kubectl get gateway -n bigboss-dev
+      kubectl get httproute -n bigboss-dev
+
+      Write-Host "Gateway LoadBalancer service"
+
+      kubectl get service bigboss-dev-gateway-approuting-istio -n bigboss-dev
+
+      Write-Host "======================================"
+      Write-Host "BIGBOSS DEV DEPLOYMENT COMPLETED"
+      Write-Host "Docker Image: $fullImage"
+      Write-Host "AKS Cluster: $clusterName"
+      Write-Host "Namespace: bigboss-dev"
+      Write-Host "======================================"
