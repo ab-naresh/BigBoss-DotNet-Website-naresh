@@ -1,0 +1,24 @@
+
+subscription_id = "YOUR-SUBSCRIPTION-ID"
+
+tenant_id       = "YOUR-TENANT-ID"
+
+client_id       = "YOUR-APPLICATION-CLIENT-ID"
+
+location = "Central India"
+
+resource_group_name = "Naresh-AKS-RG"
+
+vnet_name = "Naresh-AKS-VNet"
+
+subnet_name = "Naresh-AKS-Subnet"
+
+acr_name = "YOUR-GLOBALLY-UNIQUE-ACR-NAME"
+
+aks_name = "Naresh-AKS-Cluster"
+
+dns_prefix = "nareshaksdemo"
+
+node_count = 1
+
+vm_size = "Standard_D2s_v3"
